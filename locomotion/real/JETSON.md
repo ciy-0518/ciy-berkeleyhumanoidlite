@@ -1,0 +1,74 @@
+# 젯슨(또는 로봇 PC)에서 다리 정책 실행 준비
+
+이 문서의 명령은 `locomotion/real/` 의 도구만 쓴다. **젯슨의 기존 `run.sh` 와 `teleop_app` 은 건드리지 않는다**(수정·실행·중지 모두 하지 않음. 그것들이 CAN 을 쓰고 있으면 먼저 사람이 정리한다).
+
+## 1. 코드 받기
+
+```bash
+cd <저장소>/Berkeley-Humanoid-Lite-Lowlevel     # 이 저장소 위치
+git fetch origin && git checkout locomotion && git pull
+```
+
+`recoil` 은 이 저장소의 `berkeley_humanoid_lite_lowlevel/recoil` 을 스크립트가 직접 import 한다(경로 자동 추가). `pip install -e .` 은 하지 않아도 된다.
+
+## 2. 가상환경 (한 번만)
+
+```bash
+python3 -m venv ~/venvs/bhl_loco
+~/venvs/bhl_loco/bin/pip install --upgrade pip
+~/venvs/bhl_loco/bin/pip install numpy onnxruntime pyyaml python-can pyserial
+```
+
+- torch, omegaconf, inputs, mujoco 는 설치하지 않는다(실기 `--backend can` 에는 필요 없다).
+- onnxruntime: PyPI 에 aarch64(CPU) 휠이 있다. Python 3.8(JetPack 5 / Ubuntu 20.04)에서 최신판이 안 깔리면 `pip install "onnxruntime<1.20"`.
+- ROS 가 깔린 PC 에서는 실행할 때 `PYTHONPATH=` 를 앞에 붙여 ROS 경로가 섞이지 않게 한다(아래 명령에 포함).
+- IMU 시리얼 권한: `groups` 에 `dialout` 이 없으면 `sudo usermod -aG dialout $USER` 후 다시 로그인.
+
+공통 변수:
+
+```bash
+cd <저장소>/Berkeley-Humanoid-Lite-Lowlevel/locomotion/real
+PY="env PYTHONPATH= $HOME/venvs/bhl_loco/bin/python"
+CFG=../policy/biped_20260328/policy_latest.yaml      # 우리 정책 (도착 후)
+# 업스트림 정책으로 시험할 때 (bhl_upstream clone 이 있으면):
+# CFG=~/code_workspace/bhl_upstream/configs/policy_biped_25hz_a.yaml
+# POL="--policy ~/code_workspace/bhl_upstream/checkpoints/policy_biped_25hz_a.onnx"
+```
+
+## 3. CAN 올리기
+
+**팔 어댑터는 뽑고 다리 어댑터 2개만 꽂는다.**
+
+```bash
+ip -br link                    # 어댑터 이름 확인. 젯슨은 보드 자체 CAN(mttcan)이 can0 일 수 있다
+sudo ip link set <왼다리후보> up type can bitrate 1000000
+sudo ip link set <오른다리후보> up type can bitrate 1000000
+```
+
+버스 이름은 어디에도 기본값이 없다. 아래 B-1 판정으로 왼/오른을 정한다.
+
+## 4. 실기 순서 (단계마다 확인하고 다음으로)
+
+| 단계 | 명령 | 통과 조건 |
+|---|---|---|
+| B-1 버스 확인 | `$PY leg_check.py --buses can0 can1` (올린 이름 전부) | 한 버스는 "왼다리 버스" {1,3,5,7,11,13}, 다른 하나는 "오른다리 버스" {2,4,6,8,12,14}. "팔 버스로 보임"이 나오면 중단 |
+| B-2 IMU 확인 | `$PY imu_check.py --scan` → `$PY imu_check.py --port /dev/ttyUSB0 --baud 460800` | 똑바로 g≈(0,0,−1), 앞으로 숙이면 g_x>0, 왼쪽이 내려가면 g_y>0. 안 맞으면 `--remap`, 안 되면 `--fake-imu` 로 간다 |
+| B-3 캘리브레이션 | `$PY calibrate_legs.py --left-bus L --right-bus R` → 각 관절을 안내된 방향 끝까지 밀고 Enter → `$PY leg_check.py --buses L R --read` | 다리를 똑바로 내렸을 때 오프셋적용 값이 모두 0 근처 |
+| B-4 부호 확인 | `$PY leg_check.py --buses L R --read` 를 보며 `joint_signs.md` 대로 하나씩 손으로 | + 방향으로 움직일 때 값이 커짐. 다르면 멈추고 보고 |
+| B-5 기본 자세 | 거치대에 매달아 발이 떠 있는지 확인 → `$PY run_legs.py --backend can --left-bus L --right-bus R --config $CFG $POL --fake-imu --torque-limit 3` → `y` → `r` | 4초 동안 쪼그린 기본 자세로 감. 이상하면 space. **여기서 멈추고 보고** |
+| B-6 정책 실행 | 같은 상태에서 `t` → `0` → `1` → `2` (업스트림 정책은 공중에서 `4`(0.5) 이상이어야 다리를 흔든다) | 다리가 번갈아 움직임. 문제 있으면 space. 영상 촬영. 괜찮으면 `--torque-limit 4` 로 다시 |
+
+`run_legs.py` 키: `r` 기본 자세(4초) / `t` 정책 실행(r 이 끝난 뒤만) / `space`·`q` 전 관절 DAMPING / `0`–`5` 속도 0, 0.15, 0.25, 0.35, 0.5, 0.6 / `Ctrl+C` DAMPING → 2초 → IDLE → 종료.
+
+자동 정지(DAMPING 으로 바뀌고 이유를 출력): 모터 응답 10회 연속 없음, 목표와 측정 차이 0.8 rad 초과, 실 IMU 값이 0.2초 넘게 안 바뀜.
+목표는 관절 범위 안쪽 0.05 rad 로 자르고, 정책 한 스텝당 변화는 0.15 rad 로 제한한다.
+
+로그: `locomotion/real/logs/run_<시각>_can.csv` (git 제외).
+
+## 5. 끝낼 때
+
+```bash
+sudo ip link set <L> down; sudo ip link set <R> down
+```
+
+`calibration.yaml` 은 로봇마다 다르므로 git 에 올리지 않는다(.gitignore). 다른 PC 로 옮길 때는 파일을 직접 복사한다.

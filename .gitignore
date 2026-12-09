@@ -8,3 +8,8 @@ venv/
 
 # OS
 .DS_Store
+
+# locomotion: rendered videos (not tracked)
+locomotion/media/
+locomotion/real/logs/
+locomotion/real/calibration*.yaml

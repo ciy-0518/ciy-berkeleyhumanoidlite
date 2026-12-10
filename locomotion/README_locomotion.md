@@ -90,7 +90,7 @@ MUJOCO_GL=egl $PY locomotion/sim_fixed_cmd.py --config $CFG --headless --vx 0 --
 
 ## 실기 실행기
 
-실기용 도구(버스·IMU 확인, 캘리브레이션, 부호표, 실행기)는 `real/` 에 있다. 순서와 명령은 `real/JETSON.md`.
+실기용 도구(버스 점검 `ping_legs.py`·CAN 올리기 `can_up.sh`, IMU 확인, 캘리브레이션, 부호표, 실행기)는 `real/` 에 있다. 순서와 명령은 `real/JETSON.md`.
 
 ## 실기 코드 요약 (읽기만 함, 실행하지 않음)
 

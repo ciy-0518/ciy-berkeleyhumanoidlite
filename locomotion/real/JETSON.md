@@ -37,13 +37,17 @@ CFG=../policy/biped_20260328/policy_latest.yaml      # 우리 정책 (시연 기
 
 ## 3. CAN 올리기
 
-**팔 어댑터는 뽑고 다리 어댑터 2개만 꽂는다.**
+**팔 어댑터는 뽑고 다리 어댑터 2개만 꽂는다.** USB 를 다시 꽂으면 이름(can0, can1 …)이 바뀔 수 있으니 매번 확인한다.
 
 ```bash
 ip -br link                    # 어댑터 이름 확인. 젯슨은 보드 자체 CAN(mttcan)이 can0 일 수 있다
-sudo ip link set <왼다리후보> up type can bitrate 1000000
-sudo ip link set <오른다리후보> up type can bitrate 1000000
+./can_up.sh <이름1> <이름2>     # 팔과 같은 옵션: down → type can bitrate 1000000 → up (sudo 암호를 묻는다)
+CAN_DRY=1 ./can_up.sh <이름1>   # 명령만 찍어 보기
 ```
+
+- 팔에서 쓰던 옵션 그대로다(bitrate 1000000 만 지정, 나머지는 드라이버 기본값: sample-point 0.750, qlen 10).
+- 이 어댑터(canable gs_usb)는 `restart-ms` 를 지원하지 않는다. **BUS-OFF 가 되면 `./can_up.sh <이름>` 으로 down → up 하는 것만이 푸는 방법**이다.
+- 버스가 BUS-OFF 인 채로 두면 어댑터가 마지막 프레임을 계속 다시 보내며 에러를 낸다. 점검을 멈출 때는 `sudo ip link set <이름> down` 으로 내려 둔다.
 
 버스 이름은 어디에도 기본값이 없다. 아래 B-1 판정으로 왼/오른을 정한다.
 
@@ -51,7 +55,7 @@ sudo ip link set <오른다리후보> up type can bitrate 1000000
 
 | 단계 | 명령 | 통과 조건 |
 |---|---|---|
-| B-1 버스 확인 | `$PY leg_check.py --buses can0 can1` (올린 이름 전부) | 한 버스는 "왼다리 버스" {1,3,5,7,11,13}, 다른 하나는 "오른다리 버스" {2,4,6,8,12,14}. "팔 버스로 보임"이 나오면 중단 |
+| B-1 버스 확인 | `$PY ping_legs.py --buses <이름1> <이름2>` (팔 ping_biarm 과 같은 방식, 읽기만). 한 다리만 보려면 `--ids 1 3 5 7 11 13`, 위치는 `--read`/`--watch`, 펌웨어·전압은 `--info` | 한 버스는 "왼다리 버스, 물어본 ID 모두 응답", 다른 하나는 "오른다리 버스 …", 에러 프레임 0, 끝에 `OK → --left-bus … --right-bus …`. "팔 버스로 보임"이 나오면 중단. BUS-OFF·프로토콜 오류면 배선 점검 후 `./can_up.sh` 로 다시 올리고 반복 |
 | B-2 IMU 확인 | `$PY imu_check.py --scan` → `$PY imu_check.py --port /dev/ttyUSB0 --baud 460800` | 똑바로 g≈(0,0,−1), 앞으로 숙이면 g_x>0, 왼쪽이 내려가면 g_y>0. 안 맞으면 `--remap`, 안 되면 `--fake-imu` 로 간다 |
 | B-3 캘리브레이션 | `$PY calibrate_legs.py --left-bus L --right-bus R` → 각 관절을 안내된 방향 끝까지 밀고 Enter → `$PY leg_check.py --buses L R --read` | 다리를 똑바로 내렸을 때 오프셋적용 값이 모두 0 근처 |
 | B-4 부호 확인 | `$PY leg_check.py --buses L R --read` 를 보며 `joint_signs.md` 대로 하나씩 손으로 | + 방향으로 움직일 때 값이 커짐. 다르면 멈추고 보고 |

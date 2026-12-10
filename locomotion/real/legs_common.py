@@ -35,6 +35,8 @@ SIDES = ["left"] * 6 + ["right"] * 6
 CAN_IDS = [1, 3, 5, 7, 11, 13, 2, 4, 6, 8, 12, 14]
 LEFT_IDS = {1, 3, 5, 7, 11, 13}
 RIGHT_IDS = {2, 4, 6, 8, 12, 14}
+# --legs: which joints (policy order indices) are driven. "right" = right leg only, left leg unpowered
+LEG_SETS = {"both": list(range(12)), "right": list(range(6, 12))}
 AXIS_SIGNS = np.array([-1, 1, -1, -1, -1, 1, -1, 1, 1, 1, 1, 1], dtype=np.float64)
 
 # joint ranges [rad] from the assets MJCF (berkeley_humanoid_lite_biped.xml)
@@ -137,6 +139,7 @@ def open_bus(recoil, name):
 
 
 def ping_ids(bus, ids=range(1, 15), timeout=0.05):
+    """Ping each id once (pass only the ids you may talk to: with --legs right, never left-leg ids)."""
     ok = []
     for i in ids:
         try:

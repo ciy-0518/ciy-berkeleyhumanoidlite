@@ -70,6 +70,25 @@ CAN_DRY=1 ./can_up.sh <이름1>   # 명령만 찍어 보기
 
 로그: `locomotion/real/logs/run_<시각>_can.csv` (git 제외).
 
+## 4R. 오른다리만 시연 (왼다리 고장 시, 2026-12-10)
+
+왼다리는 24 V·CAN 모두 분리. 오른다리 어댑터는 시리얼 `0028001E4143570320383230` 만 쓴다(`can_up.sh`·`ping_legs.py` 가 시리얼을 찍어 준다).
+`--legs right` 이면 오른다리 버스 하나만 열고, 왼다리 ID(1,3,5,7,11,13)로는 핑도 보내지 않는다.
+
+```bash
+ip -br link                                                   # R = 오른다리 어댑터 이름
+./can_up.sh R
+$PY ping_legs.py --buses R --ids 2 4 6 8 12 14                 # B-1: 시리얼 0028, 6개 응답, 에러 0
+$PY calibrate_legs.py --legs right --right-bus R               # B-3: IDLE, 손으로 각 관절 안내 방향 끝까지 → Enter
+$PY ping_legs.py --buses R --ids 2 4 6 8 12 14 --watch --calibration calibration.yaml   # B-3 확인·B-4 부호 (joint_signs.md 6~11행)
+$PY run_legs.py --backend can --legs right --right-bus R --config $CFG --fake-imu --torque-limit 3 --vx 0 --right-source replay
+#   B-5: y → r (4초 뒤 기본 자세, 여기서 멈추고 보고)   B-6: t → 0 → 1, 영상 촬영. 이상 없으면 --torque-limit 4 로 다시
+#   정지: space (그래도 안 되면 멀티탭)
+```
+
+- 시연 기본은 `--right-source replay`: 양다리 정책이 매달린 상태(시뮬)에서 낸 오른다리 궤적(`right_gait_0.00.csv`, `right_gait_0.15.csv`)을 25 Hz 로 반복한다. 숫자키 `0`·`1` 이 두 궤적을 고르고, 시작은 기본 자세에서 1초 동안 부드럽게 이어진다. 시뮬에서 엉덩이 약 ±14°, 무릎 p-p 1.2 rad(뒤로 약 90°까지 접힘), 주기 0.96초로 양다리 때와 같다.
+- `--right-source` 를 빼면(`policy`) 정책을 실시간으로 돌리고 왼다리 입력은 기본 자세·속도 0 으로 준다. 리듬은 규칙적이지만 엉덩이 약 ±35°, 주기 1.2초로 양다리 때보다 두 배 넘게 크게 흔든다. 거치대 간섭을 먼저 본다.
+
 ## 5. 끝낼 때
 
 ```bash

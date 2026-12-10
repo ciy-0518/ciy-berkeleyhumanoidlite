@@ -20,9 +20,12 @@ Usage (from locomotion/real/):
   ... ping_legs.py --buses can0 --ids 1 3 5 7 11 13        # only some IDs
   ... ping_legs.py --buses can0 can1 --read                # + position once
   ... ping_legs.py --buses can0 can1 --watch               # + position at 10 Hz (Ctrl+C)
+  ... ping_legs.py --buses can1 --ids 2 4 6 8 12 14 --watch --calibration calibration.yaml
+                                                          # + joint angle (sign + offset applied, B-3/B-4)
   ... ping_legs.py --buses can0 can1 --info                # + firmware version, mode, error, bus voltage
 """
 import argparse
+import math
 import os
 import struct
 import subprocess
@@ -30,7 +33,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from legs_common import import_recoil  # noqa: E402
+from legs_common import AXIS_SIGNS, CAN_IDS, import_recoil, load_calibration  # noqa: E402
 
 import can  # noqa: E402
 
@@ -310,7 +313,11 @@ def main():
     ap.add_argument("--read", action="store_true", help="응답한 모터 위치 한 번 (raw, 부호·오프셋 미적용)")
     ap.add_argument("--watch", action="store_true", help="응답한 모터 위치 10 Hz (Ctrl+C)")
     ap.add_argument("--info", action="store_true", help="응답한 모터 펌웨어 버전·모드·에러·전원 전압 (읽기만)")
+    ap.add_argument("--calibration", default=None, help="--read/--watch 에 관절각(부호·오프셋 적용, 도)도 표시")
     args = ap.parse_args()
+    offs = load_calibration(args.calibration) if args.calibration else None
+    if args.calibration and offs is None:
+        sys.exit(f"캘리브레이션 파일 없음: {args.calibration}")
     ids = sorted(set(args.ids))
 
     recoil = import_recoil()
@@ -354,8 +361,11 @@ def main():
                 rows = []
                 for n, d in targets:
                     p = buses[n].read_param(d, P)
-                    rows.append(f"  {n} ID {d:2d} {JOINT_OF_ID.get(d, '?'):16s} "
-                                + ("응답 없음" if p is None else f"{p:+8.3f} rad"))
+                    txt = "응답 없음" if p is None else f"raw {p:+8.3f} rad"
+                    if p is not None and offs is not None and d in CAN_IDS:
+                        i = CAN_IDS.index(d)
+                        txt += f"   관절 {math.degrees(p * AXIS_SIGNS[i] - offs[i]):+7.1f}°"
+                    rows.append(f"  {n} ID {d:2d} {JOINT_OF_ID.get(d, '?'):16s} " + txt)
                 return rows
             if args.watch:
                 try:
@@ -363,7 +373,7 @@ def main():
                         t = time.monotonic()
                         errs = "  ".join(f"{n}: {lb.err.n}" for n, lb in buses.items())
                         print("\033[2J\033[H" + time.strftime("%H:%M:%S")
-                              + "  raw 위치 (부호·오프셋 미적용). Ctrl+C 종료\n" + "\n".join(snap())
+                              + "  raw 위치" + (" + 관절각(캘리브레이션 적용)" if offs is not None else " (부호·오프셋 미적용)") + ". Ctrl+C 종료\n" + "\n".join(snap())
                               + f"\n  누적 에러 프레임  {errs}", flush=True)
                         time.sleep(max(0.0, 0.1 - (time.monotonic() - t)))
                 except KeyboardInterrupt:

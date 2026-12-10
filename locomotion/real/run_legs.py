@@ -19,6 +19,13 @@ Real robot (B-5):
 Sim test:
   python run_legs.py --backend sim --hang --fake-imu --config ... --script "r@0,t@5,2@8,space@20,quit@22"
 
+Right leg only (left leg unpowered; only the right bus is opened, left-leg ids never get a frame):
+  python run_legs.py --backend can --legs right --right-bus can1 --config ... --fake-imu --torque-limit 3 --vx 0 \
+      [--right-source replay]
+  --right-source policy (default): policy input for the left leg = default pose, velocity 0; right outputs used.
+  --right-source replay: loop right_gait_<vx>.csv (right-leg targets the policy produced with both legs, sim,
+      hanging; made by tools/make_right_gait.py), nearest vx to the number key, 1 s fade-in from the default pose.
+
 Dependencies for --backend can: numpy, onnxruntime, pyyaml, python-can, pyserial (no torch/omegaconf/inputs).
 --backend sim additionally needs mujoco (robot PC).
 """
@@ -36,12 +43,13 @@ import onnxruntime as ort
 import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from legs_common import (AXIS_SIGNS, CAN_IDS, GRAVITY, HERE, JOINT_NAMES, JOINT_RANGES, SHORT_NAMES,  # noqa: E402
-                         SIDES, apply_remap, classify_bus, import_recoil, joint_to_motor, load_calibration, open_bus,
+from legs_common import (AXIS_SIGNS, CAN_IDS, GRAVITY, HERE, JOINT_NAMES, JOINT_RANGES, LEG_SETS,  # noqa: E402
+                         RIGHT_IDS, SHORT_NAMES, SIDES, apply_remap, classify_bus, import_recoil, joint_to_motor, load_calibration, open_bus,
                          motor_to_joint, parse_remap, ping_ids, quat_rotate_inverse)
 
 CONTROL_DT = 0.01          # 100 Hz command rate
 INIT_SEC = 4.0
+REPLAY_RAMP_SEC = 1.0      # replay: fade from the default pose into the recorded gait
 MODE_IDLE, MODE_DAMPING, MODE_POSITION = "IDLE", "DAMPING", "POSITION"
 ST_DAMPING, ST_INIT, ST_READY, ST_RUNNING = "DAMPING", "INIT", "READY", "RUNNING"
 
@@ -91,6 +99,22 @@ class Policy:
         return clipped.astype(np.float64) * self.scale + self.default_q
 
 
+def load_gaits(gait_dir):
+    """right_gait_<vx>.csv -> {vx: (N, 6) right-leg joint targets at policy rate} (tools/make_right_gait.py)."""
+    out = {}
+    if not os.path.isdir(gait_dir):
+        return out
+    for fn in sorted(os.listdir(gait_dir)):
+        if fn.startswith("right_gait_") and fn.endswith(".csv"):
+            try:
+                vx = float(fn[len("right_gait_"):-4])
+            except ValueError:
+                continue
+            arr = np.genfromtxt(os.path.join(gait_dir, fn), delimiter=",", comments="#")
+            out[vx] = np.atleast_2d(arr)[:, 1:7]
+    return out
+
+
 # =============================================================== IMU sources
 class FakeImu:
     kind = "fake"
@@ -123,11 +147,14 @@ class SerialImuSource:
 class CanBackend:
     name = "can"
 
-    def __init__(self, left_bus, right_bus):
-        if left_bus == right_bus:
+    def __init__(self, left_bus, right_bus, legs="both"):
+        """legs="right": only the right bus is opened and only right-leg ids ever get a frame."""
+        if legs == "both" and left_bus == right_bus:
             raise SystemExit("--left-bus 와 --right-bus 가 같다.")
         self.recoil = import_recoil()
-        self.bus_names = {"left": left_bus, "right": right_bus}
+        self.legs = legs
+        self.active = LEG_SETS[legs]
+        self.bus_names = {"left": left_bus, "right": right_bus} if legs == "both" else {"right": right_bus}
         self.buses = {}
         for side, name in self.bus_names.items():
             bus, err = open_bus(self.recoil, name)
@@ -135,11 +162,18 @@ class CanBackend:
                 self.close()
                 raise SystemExit(err)
             self.buses[side] = bus
-        self.joints = [(self.buses[SIDES[i]], CAN_IDS[i]) for i in range(12)]
+        self.joints = {i: (self.buses[SIDES[i]], CAN_IDS[i]) for i in self.active}
         self.inject = None
 
     def check_buses(self):
         lines, ok = [], True
+        if self.legs == "right":
+            want = sorted(RIGHT_IDS)
+            ids = ping_ids(self.buses["right"], ids=want, timeout=0.1)
+            ok = ids == want
+            lines.append(f"  right = {self.bus_names['right']}: 오른다리 ID 만 핑 {want} → 응답 {ids} "
+                         f"{'(6개 모두)' if ok else '(빠짐 ' + str(sorted(set(want) - set(ids))) + ')'}")
+            return ok, "\n".join(lines)
         for side in ("left", "right"):
             ids = ping_ids(self.buses[side])
             role, text = classify_bus(ids)
@@ -150,7 +184,7 @@ class CanBackend:
 
     def configure(self, kp, kd, tl):
         r = self.recoil
-        for i, (bus, cid) in enumerate(self.joints):
+        for i, (bus, cid) in self.joints.items():
             bus.set_mode(cid, r.Mode.IDLE)
             time.sleep(0.001)
             bus.write_position_kp(cid, float(kp[i]))
@@ -165,7 +199,7 @@ class CanBackend:
     def set_mode_all(self, mode):
         r = self.recoil
         m = {MODE_IDLE: r.Mode.IDLE, MODE_DAMPING: r.Mode.DAMPING, MODE_POSITION: r.Mode.POSITION}[mode]
-        for bus, cid in self.joints:
+        for bus, cid in self.joints.values():
             if mode == MODE_POSITION:
                 bus.feed(cid)
             bus.set_mode(cid, m)
@@ -182,10 +216,11 @@ class CanBackend:
         """PDO2 to every joint (left/right pairs like upstream). Returns motor-frame pos, vel (NaN = no answer)."""
         pos, vel = np.full(12, np.nan), np.full(12, np.nan)
         for k in range(6):
-            for i in (k, k + 6):
+            pair = [i for i in (k, k + 6) if i in self.joints]
+            for i in pair:
                 bus, cid = self.joints[i]
                 bus.transmit_pdo_2(cid, float(targets_m[i]), 0.0)
-            for i in (k, k + 6):
+            for i in pair:
                 bus, cid = self.joints[i]
                 pos[i], vel[i] = self._recv(bus, cid)
         return pos, vel
@@ -216,6 +251,7 @@ class SimBackend:
         names = [self.m.actuator(i).name for i in range(self.m.nu)]
         assert names == JOINT_NAMES, names
         self.offsets = offsets
+        self.active = LEG_SETS[args.legs]
         self.substeps = int(round(CONTROL_DT / physics_dt))
         self.mode = [MODE_IDLE] * 12
         self.kp = np.zeros(12)
@@ -279,10 +315,11 @@ class SimBackend:
 
     def configure(self, kp, kd, tl):
         self.kp, self.kd, self.tl = np.array(kp, float), np.array(kd, float), np.array(tl, float)
-        self.mode = [MODE_DAMPING] * 12
+        self.mode = [MODE_DAMPING if i in self.active else MODE_IDLE for i in range(12)]
 
     def set_mode_all(self, mode):
-        self.mode = [mode] * 12
+        for i in self.active:
+            self.mode[i] = mode
 
     def _raw(self):
         q = self.d.qpos[7:].copy()
@@ -407,6 +444,16 @@ class Runner:
         self.lo = JOINT_RANGES[:, 0] + args.range_margin
         self.hi = JOINT_RANGES[:, 1] - args.range_margin
         self.steps_per_policy = int(round(self.policy.policy_dt / CONTROL_DT))
+        self.active = LEG_SETS[args.legs]
+        self.inactive = [i for i in range(12) if i not in self.active]
+        self.replay = None
+        if args.right_source == "replay":
+            self.replay = load_gaits(args.gait_dir)
+            if not self.replay:
+                raise SystemExit(f"재생할 궤적이 없다: {args.gait_dir}/right_gait_<vx>.csv (tools/make_right_gait.py)")
+            print("재생 궤적: " + ", ".join(f"vx {v:.2f} ({len(g)} 스텝 = {len(g) * self.policy.policy_dt:.2f}s)"
+                                         for v, g in sorted(self.replay.items())))
+        self.rep_vx, self.rep_idx, self.rep_steps = None, 0, 0
 
         offs = load_calibration(args.calibration)
         if args.backend == "can":
@@ -419,9 +466,12 @@ class Runner:
         if args.backend == "can" and not args.fake_imu and not args.imu_port:
             raise SystemExit("IMU 를 정해야 한다: --imu-port/--imu-baud 또는 --fake-imu")
         if args.backend == "can":
-            if not args.left_bus or not args.right_bus:
+            if args.legs == "right":
+                if not args.right_bus:
+                    raise SystemExit("--legs right 는 --right-bus 가 필요하다 (기본값 없음)")
+            elif not args.left_bus or not args.right_bus:
                 raise SystemExit("--backend can 은 --left-bus 와 --right-bus 가 필요하다 (기본값 없음)")
-            self.backend = CanBackend(args.left_bus, args.right_bus)
+            self.backend = CanBackend(args.left_bus, args.right_bus, args.legs)
         else:
             self.backend = SimBackend(args, offs, self.default_q, float(cfg.get("physics_dt", 0.0005)))
         if args.inject:
@@ -511,6 +561,7 @@ class Runner:
                 self.say("t: r 보간이 끝난(READY) 뒤에만 된다")
                 return
             self.policy.reset()
+            self.rep_vx, self.rep_idx, self.rep_steps = None, 0, 0
             self.policy_target = self.target.copy()
             self.seg_a = self.seg_b = self.target.copy()
             self.seg_k = self.steps_per_policy
@@ -540,7 +591,13 @@ class Runner:
             return self.default_q.copy()
         # RUNNING
         if self.seg_k >= self.steps_per_policy:
-            raw_tgt = self.policy.step(self.cmd, gyro, quat, self.q_valid, self.dq)
+            if self.replay is not None:
+                raw_tgt = self.replay_target()
+            else:
+                raw_tgt = self.policy.step(self.cmd, gyro, quat, self.q_valid, self.dq)
+                if a.left_prev_action == "zero" and self.inactive:
+                    self.policy.prev_actions[self.inactive] = 0.0
+            raw_tgt[self.inactive] = self.default_q[self.inactive]
             delta = raw_tgt - self.policy_target
             lim = np.clip(delta, -a.max_step, a.max_step)
             n = int(np.sum(np.abs(delta - lim) > 1e-9))
@@ -553,13 +610,33 @@ class Runner:
             return self.seg_b.copy()
         return self.seg_a + (self.seg_b - self.seg_a) * (self.seg_k / self.steps_per_policy)
 
+    def replay_target(self):
+        """Next recorded right-leg target (policy rate). Starts at the phase closest to the default pose and
+        fades in over REPLAY_RAMP_SEC; a number key switches to the recording with the nearest vx (same phase)."""
+        vx = min(self.replay, key=lambda v: abs(v - self.cmd[0]))
+        seq = self.replay[vx]
+        d_r = self.default_q[6:12]
+        if self.rep_vx is None:
+            self.rep_idx = int(np.argmin(np.linalg.norm(seq - d_r, axis=1)))
+        elif vx != self.rep_vx:
+            self.rep_idx = int(round(self.rep_idx / len(self.replay[self.rep_vx]) * len(seq))) % len(seq)
+            self.say(f"재생 궤적 vx {vx:.2f} 로 바꿈")
+        else:
+            self.rep_idx = (self.rep_idx + 1) % len(seq)
+        self.rep_vx = vx
+        w = min(1.0, self.rep_steps * self.policy.policy_dt / REPLAY_RAMP_SEC)
+        self.rep_steps += 1
+        tgt = self.default_q.copy()
+        tgt[6:12] = d_r + w * (seq[self.rep_idx] - d_r)
+        return tgt
+
     # ---- main
     def run(self):
         a = self.args
         ok, text = self.backend.check_buses()
         print("버스 확인:\n" + text)
         if not ok:
-            raise SystemExit("왼/오른 다리 버스 판정이 맞지 않아 종료한다. (leg_check.py 로 확인)")
+            raise SystemExit("다리 버스 판정이 맞지 않아 종료한다. (ping_legs.py 로 확인)")
 
         # wait for the IMU (real serial only)
         if self.imu.kind == "serial":
@@ -574,10 +651,16 @@ class Runner:
         print(f"\n정책: {self.policy.path}")
         print(f"kp {self.kp[0]:g}  kd {self.kd[0]:g}  토크제한 {self.tl[0]:g} Nm  max-step {a.max_step} rad  "
               f"보간 {a.interp}  IMU {self.imu.kind}{' remap ' + a.remap if a.remap else ''}")
+        print(f"다리: {a.legs}  오른다리 목표: {a.right_source}"
+              + (f"  (왼다리 입력은 기본 자세·속도 0, 이전 행동 {a.left_prev_action})" if a.legs == "right" else ""))
         print(f"캘리브레이션: {a.calibration if a.backend == 'can' or os.path.exists(a.calibration) else '없음(0)'}")
         if a.backend == "can":
-            print("\n[legs-only-confirm] 다리 모터 12개에 kp/kd/토크제한을 쓰고 DAMPING 으로 바꾼다.")
-            print(f"  왼다리 버스 {a.left_bus}, 오른다리 버스 {a.right_bus}")
+            if a.legs == "right":
+                print("\n[legs-only-confirm] 오른다리 모터 6개(ID 2,4,6,8,12,14)에만 kp/kd/토크제한을 쓰고 DAMPING 으로 바꾼다.")
+                print(f"  오른다리 버스 {a.right_bus}. 왼다리 ID 로는 아무것도 보내지 않는다.")
+            else:
+                print("\n[legs-only-confirm] 다리 모터 12개에 kp/kd/토크제한을 쓰고 DAMPING 으로 바꾼다.")
+                print(f"  왼다리 버스 {a.left_bus}, 오른다리 버스 {a.right_bus}")
             print("  팔 어댑터는 뽑았는가? 로봇은 거치대에 매달려 발이 떠 있는가?")
             ans = input("  계속하려면 y: ").strip()
             if ans != "y":
@@ -604,6 +687,8 @@ class Runner:
                 pos_m, vel_m = self.backend.exchange(joint_to_motor(self.target, self.offsets))
                 q = motor_to_joint(pos_m, self.offsets)
                 dq = vel_m * AXIS_SIGNS
+                q[self.inactive] = self.default_q[self.inactive]     # --legs right: left leg = default pose
+                dq[self.inactive] = 0.0
                 miss = np.isnan(q)
                 self.miss = np.where(miss, self.miss + 1, 0)
                 self.q = q
@@ -701,6 +786,13 @@ def main():
     ap.add_argument("--backend", choices=["can", "sim"], required=True)
     ap.add_argument("--config", required=True, help="deploy yaml (policy_latest.yaml or upstream policy_biped_25hz_a.yaml)")
     ap.add_argument("--policy", default=None, help="onnx path (default: from the yaml)")
+    ap.add_argument("--legs", choices=["both", "right"], default="both",
+                    help="right: drive only the right leg (left leg unpowered; only --right-bus needed)")
+    ap.add_argument("--right-source", choices=["policy", "replay"], default="policy",
+                    help="policy: live policy, left-leg input = default pose; replay: recorded right_gait_<vx>.csv")
+    ap.add_argument("--gait-dir", default=HERE, help="where right_gait_<vx>.csv are (replay)")
+    ap.add_argument("--left-prev-action", choices=["policy", "zero"], default="policy",
+                    help="--legs right: left part of the previous-action input (policy's own output, or 0)")
     ap.add_argument("--left-bus", default=None)
     ap.add_argument("--right-bus", default=None)
     ap.add_argument("--calibration", default=os.path.join(HERE, "calibration.yaml"))

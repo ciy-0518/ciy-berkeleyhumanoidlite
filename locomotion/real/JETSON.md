@@ -29,7 +29,7 @@ python3 -m venv ~/venvs/bhl_loco
 ```bash
 cd <저장소>/Berkeley-Humanoid-Lite-Lowlevel/locomotion/real
 PY="env PYTHONPATH= $HOME/venvs/bhl_loco/bin/python"
-CFG=../policy/biped_20260328/policy_latest.yaml      # 우리 정책 (도착 후)
+CFG=../policy/biped_20260328/policy_latest.yaml      # 우리 정책 (시연 기본)
 # 업스트림 정책으로 시험할 때 (bhl_upstream clone 이 있으면):
 # CFG=~/code_workspace/bhl_upstream/configs/policy_biped_25hz_a.yaml
 # POL="--policy ~/code_workspace/bhl_upstream/checkpoints/policy_biped_25hz_a.onnx"
@@ -55,13 +55,14 @@ sudo ip link set <오른다리후보> up type can bitrate 1000000
 | B-2 IMU 확인 | `$PY imu_check.py --scan` → `$PY imu_check.py --port /dev/ttyUSB0 --baud 460800` | 똑바로 g≈(0,0,−1), 앞으로 숙이면 g_x>0, 왼쪽이 내려가면 g_y>0. 안 맞으면 `--remap`, 안 되면 `--fake-imu` 로 간다 |
 | B-3 캘리브레이션 | `$PY calibrate_legs.py --left-bus L --right-bus R` → 각 관절을 안내된 방향 끝까지 밀고 Enter → `$PY leg_check.py --buses L R --read` | 다리를 똑바로 내렸을 때 오프셋적용 값이 모두 0 근처 |
 | B-4 부호 확인 | `$PY leg_check.py --buses L R --read` 를 보며 `joint_signs.md` 대로 하나씩 손으로 | + 방향으로 움직일 때 값이 커짐. 다르면 멈추고 보고 |
-| B-5 기본 자세 | 거치대에 매달아 발이 떠 있는지 확인 → `$PY run_legs.py --backend can --left-bus L --right-bus R --config $CFG $POL --fake-imu --torque-limit 3` → `y` → `r` | 4초 동안 쪼그린 기본 자세로 감. 이상하면 space. **여기서 멈추고 보고** |
-| B-6 정책 실행 | 같은 상태에서 `t` → `0` → `1` → `2` (업스트림 정책은 공중에서 `4`(0.5) 이상이어야 다리를 흔든다) | 다리가 번갈아 움직임. 문제 있으면 space. 영상 촬영. 괜찮으면 `--torque-limit 4` 로 다시 |
+| B-5 기본 자세 | 거치대에 매달아 발이 떠 있는지 확인 → `$PY run_legs.py --backend can --left-bus L --right-bus R --config $CFG $POL --fake-imu --torque-limit 3 --vx 0` → `y` → `r` | 4초 동안 쪼그린 기본 자세로 감. 이상하면 space. **여기서 멈추고 보고** |
+| B-6 정책 실행 | 같은 상태에서 `t`(명령 0 으로 시작) → 우리 정책은 `0` 그대로, 이어서 `1`(0.15). 좌우 번갈림이 가장 뚜렷한 구간이다. `3`~`5` 는 번갈림이 약해진다. 업스트림 정책이면 `4`(0.5) 이상에서만 흔들고 동작이 크다(엉덩이 약 ±34°) | 다리가 번갈아 움직임. 문제 있으면 space. 영상 촬영. 괜찮으면 `--torque-limit 4` 로 다시 |
 
 `run_legs.py` 키: `r` 기본 자세(4초) / `t` 정책 실행(r 이 끝난 뒤만) / `space`·`q` 전 관절 DAMPING / `0`–`5` 속도 0, 0.15, 0.25, 0.35, 0.5, 0.6 / `Ctrl+C` DAMPING → 2초 → IDLE → 종료.
 
 자동 정지(DAMPING 으로 바뀌고 이유를 출력): 모터 응답 10회 연속 없음, 목표와 측정 차이 0.8 rad 초과, 실 IMU 값이 0.2초 넘게 안 바뀜.
 목표는 관절 범위 안쪽 0.05 rad 로 자르고, 정책 한 스텝당 변화는 0.15 rad 로 제한한다.
+매단 시연은 이 기본값으로 둔다. **바닥에 세워 걷게 할 때만** 우리 정책은 `--track-limit 2.0 --max-step 0.5` 가 필요하다(기본값이면 1초 안에 안전장치로 멈춤, 시뮬 기준).
 
 로그: `locomotion/real/logs/run_<시각>_can.csv` (git 제외).
 
